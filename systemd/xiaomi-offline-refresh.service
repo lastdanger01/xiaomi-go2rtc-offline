@@ -1,0 +1,14 @@
+[Unit]
+Description=Refresh the Xiaomi camera resolved (signed) URL for go2rtc
+Documentation=https://github.com/AlexxIT/go2rtc
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.config/xiaomi-go2rtc-offline/refresh_resolved.py -c %h/.config/xiaomi-go2rtc-offline/config.json
+TimeoutStartSec=180
+WorkingDirectory=%h/.config/xiaomi-go2rtc-offline
+
+[Install]
+WantedBy=default.target

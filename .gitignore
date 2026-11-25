@@ -1,0 +1,28 @@
+# Real configuration MUST never be committed.
+# It contains the camera ip, Xiaomi account id, and the harvested signed URL.
+config.json
+config.local.json
+*.local.json
+
+# Harvested at runtime from the go2rtc debug log - it carries a live signature.
+resolved.txt
+resolved.url
+*.resolved
+
+# Credentials / keys
+*.key
+*.pem
+secrets/
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,30 @@
+{
+  "_comment": "Copy to ~/.config/xiaomi-go2rtc-offline/config.json and edit. No secrets belong in this file: the resolved (signed) URL is harvested from the go2rtc debug log at runtime and pushed straight back into go2rtc. Never commit a config.json containing real values - commit config.example.json instead.",
+
+  "camera": {
+    "_comment": "The Xiaomi camera. user_id is your Xiaomi account id (NOT a phone number).",
+    "ip": "192.168.0.100",
+    "did": "000000000",
+    "model": "chuangmi.camera.ipc019",
+    "user_id": "0000000000"
+  },
+
+  "instances": [
+    {
+      "_comment": "A go2rtc instance that serves this camera. api = its HTTP API base, rtsp = its RTSP base, stream = the stream name holding the camera.",
+      "name": "go2rtc-main",
+      "api": "http://127.0.0.1:1984",
+      "rtsp": "rtsp://127.0.0.1:8554",
+      "stream": "xiaomi_cam"
+    },
+    {
+      "_comment": "Optional second instance on another host. Both get refreshed.",
+      "name": "go2rtc-bridge",
+      "api": "http://192.168.0.2:1984",
+      "rtsp": "rtsp://192.168.0.2:8554",
+      "stream": "xiaomi_cam"
+    }
+  ],
+
+  "bridge_source": null
+}
