@@ -3,7 +3,7 @@ Description=Refresh the Xiaomi camera resolved URL every 30 minutes
 
 [Timer]
 OnBootSec=3min
-OnUnitActiveSec=30min
+OnUnitActiveSec=15min
 AccuracySec=1min
 Persistent=true
 Unit=xiaomi-offline-refresh.service

@@ -139,9 +139,16 @@ def trigger_dial(rtsp_base, stream, timeout=45):
 
 
 def harvest(api):
-    """Return (resolved_url, timestamp_ms) from the go2rtc debug log."""
+    """Return (resolved_url, timestamp_ms, first_seen_ms) from the go2rtc log.
+
+    The last "xiaomi: dial" line holds the newest signature. The signature
+    expires on its own, so we also track when each signature first showed
+    up in the log - that is the real age of the signature, not the age of
+    the last dial attempt.
+    """
     _, log = http("GET", f"{api}/api/log")
     best = None
+    first_seen = {}
     for line in log.split("\n"):
         line = line.strip()
         if not line:
@@ -152,15 +159,21 @@ def harvest(api):
             continue
         msg = str(d.get("message", ""))
         if "xiaomi: dial" in msg and "client_private" in msg:
-            best = (d.get("time", 0), msg.split("xiaomi: dial ", 1)[1].strip())
+            raw = msg.split("xiaomi: dial ", 1)[1].strip()
+            ts = d.get("time", 0)
+            key = raw.split("client_private=", 1)[-1].split("&", 1)[0]
+            first_seen.setdefault(key, ts)
+            best = (ts, raw)
     if not best:
-        return None, None
+        return None, None, None
 
     ts, raw = best
+    key = raw.split("client_private=", 1)[-1].split("&", 1)[0]
     parts = urllib.parse.urlsplit(raw)
     q = {k: v[0] for k, v in urllib.parse.parse_qs(parts.query).items()}
     q["transport"] = "tcp"
-    return f"xiaomi://{parts.hostname}?{urllib.parse.urlencode(q)}", ts
+    url = f"xiaomi://{parts.hostname}?{urllib.parse.urlencode(q)}"
+    return url, ts, first_seen.get(key, ts)
 
 
 def normalize_resolved(url, cam):
@@ -171,6 +184,20 @@ def normalize_resolved(url, cam):
         q["transport"] = "tcp"
         return f"xiaomi://{cam['ip']}?{urllib.parse.urlencode(q)}"
     return url
+
+
+def signature_age_ok(resolved_at_ms, max_age_minutes=90):
+    """A signed URL is good for roughly two hours.
+
+    Measured on this camera: a signature minted at 19:01 still worked at
+    20:43 and was dead by 21:33; the next one worked immediately. So the
+    real lifetime is around 2 to 2.5 hours - shorter than the 4 hours
+    assumed at first. 90 minutes is a safe cut-off.
+    """
+    if not resolved_at_ms:
+        return True
+    age_min = (time.time() * 1000 - resolved_at_ms) / 60000.0
+    return age_min < max_age_minutes
 
 
 def probe_stream(cfg):
@@ -199,14 +226,14 @@ def refresh(cfg, dry_run=False):
     cam = cfg["camera"]
     instances = cfg["instances"]
 
-    best = (0, None, None)
+    best = (0, None, None, 0)
     for inst in instances:
         trigger_dial(inst["rtsp"], inst["stream"])
-        resolved, ts = harvest(inst["api"])
+        resolved, ts, seen = harvest(inst["api"])
         if resolved and ts and ts > best[0]:
-            best = (ts, resolved, inst["name"])
+            best = (ts, resolved, inst["name"], seen)
 
-    ts, resolved, label = best
+    ts, resolved, label, first_seen = best
     if not resolved:
         return {
             "state": STATUS_ERROR,
@@ -214,9 +241,17 @@ def refresh(cfg, dry_run=False):
             "resolved_at": None,
         }
 
+    # A signature that is about to expire must not be written back.
+    if not signature_age_ok(first_seen):
+        return {
+            "state": STATUS_ERROR,
+            "message": "簽名即將過期，未寫入（需要新簽名）",
+            "resolved_at": None,
+        }
+
     resolved = normalize_resolved(resolved, cam)
-    resolved_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts / 1000))
-    age_min = round((time.time() * 1000 - ts) / 60000.0, 1)
+    resolved_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(first_seen / 1000))
+    age_min = round((time.time() * 1000 - first_seen) / 60000.0, 1)
 
     payload = {
         "state": STATUS_OK,

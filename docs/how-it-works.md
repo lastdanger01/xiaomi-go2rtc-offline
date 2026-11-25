@@ -53,8 +53,16 @@ operation. That is also why the "is it really offline?" test works: point
 3. Publish a status payload to MQTT so Home Assistant can show whether the
    offline path is currently healthy.
 
-It runs every 30 minutes from a systemd timer. The signature has been observed
-to stay valid for well over 4 hours, so 30 minutes is a comfortable margin.
+It runs every 15 minutes from a systemd timer.
+
+**The signature lives about two hours, not four.** A signature minted at 19:01
+still worked at 20:43 and was dead by 21:33; the next one worked immediately.
+A 30 minute refresh interval is too close to the edge, so use 15 minutes.
+
+**Measure the age of the signature, not the age of the last dial.** go2rtc logs
+the same signature again on every reconnect, so "time since the last dial" is
+always zero. Track the first time each signature appeared in the log instead
+(group by `client_private`).
 
 ## Two-way talk
 
@@ -64,10 +72,37 @@ it becomes offline-capable at the same time - no extra work needed.
 `scripts/talk.py` pushes a WAV file to the camera speaker over the go2rtc
 backchannel.
 
-**Note:** the Xiaomi microphone is PCMA at 16 kHz, while go2rtc 1.9.15's
-`pkg/xiaomi/miss/backchannel.go` hardcodes 8 kHz (320 bytes per frame). Feeding
-16 kHz audio into that path can play at the wrong speed - expect pitch or speed
-distortion until the frame size is corrected. Resample to 8 kHz before playing.
+**Two things bite here, and one of them is an upstream crash.**
+
+1. The clock rate has to match the camera. `chuangmi.camera.ipc019` has a
+   **PCMA/16000** backchannel, while the Home Assistant `media_player` setting
+   `audio: pcma` makes ffmpeg use `-ar:a 8000`. A clock rate mismatch is
+   rejected by go2rtc with `can't find consumer`. Use `audio: pcma/16000` for
+   this camera; the Tapo cameras are 8 kHz and stay on `pcma`.
+
+2. go2rtc 1.9.15 **panics** when PCMA audio is pushed to a Xiaomi camera
+   (upstream is unfixed, `pkg/tutk/session16.go` and `master` are identical):
+
+   ```
+   panic: runtime error: slice bounds out of range [6:0]
+     pkg/tutk.(*Session16).SessionWrite
+     pkg/xiaomi/miss.(*Client).WriteAudio
+     pkg/xiaomi/miss.(*Producer).AddTrack.func2
+   ```
+
+   `pkg/xiaomi/miss/backchannel.go` hardcodes 320 bytes per frame (as if 8 kHz),
+   but a 16 kHz camera needs 640. The wrong frame length makes the outgoing
+   message too short, and `SessionWrite` writes `buf[6:]` out of range.
+
+   The symptom is the whole go2rtc instance dying (`Exited (2)`, port 1984
+   refusing connections) while the supervisor keeps restarting it - so it looks
+   like the camera works intermittently. Every camera behind that go2rtc goes
+   down with it, not just the Xiaomi one.
+
+   The fix is to build a patched go2rtc image: compute the frame size from
+   `track.Codec.ClockRate` in the PCMA branch, and add a length guard in
+   `SessionWrite`. Until that is in place, do not push audio to this camera -
+   one push takes down go2rtc.
 
 ## Home Assistant
 
