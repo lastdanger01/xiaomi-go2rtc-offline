@@ -61,7 +61,14 @@ STATE_TOPIC = "homeassistant/sensor/xiaomi_offline_stat/state"
 STATUS_TOPIC = "xiaomi-offline/status"
 
 STATUS_OK = "ok"
+STATUS_WARN = "warn"
 STATUS_ERROR = "error"
+
+# The camera signature is minted by the Xiaomi cloud and lives ~2 to 2.5
+# hours. Measured on this camera: a signature minted at 19:01 still worked
+# at 20:43 and was dead by 21:33.
+SIGNATURE_WARN_MINUTES = 60
+SIGNATURE_MAX_MINUTES = 90
 
 
 # --------------------------------------------------------------------------
@@ -186,7 +193,7 @@ def normalize_resolved(url, cam):
     return url
 
 
-def signature_age_ok(resolved_at_ms, max_age_minutes=90):
+def signature_age_ok(resolved_at_ms, max_age_minutes=SIGNATURE_MAX_MINUTES):
     """A signed URL is good for roughly two hours.
 
     Measured on this camera: a signature minted at 19:01 still worked at
@@ -228,30 +235,45 @@ def refresh(cfg, dry_run=False):
 
     best = (0, None, None, 0)
     for inst in instances:
-        trigger_dial(inst["rtsp"], inst["stream"])
+        # Only the TUTK owner may open a direct TUTK connection to the
+        # camera. The camera accepts a single TUTK session, so a second
+        # direct dial would fight the owner for it.
+        if inst.get("tutk_owner"):
+            trigger_dial(inst["rtsp"], inst["stream"])
         resolved, ts, seen = harvest(inst["api"])
         if resolved and ts and ts > best[0]:
             best = (ts, resolved, inst["name"], seen)
 
     ts, resolved, label, first_seen = best
-    if not resolved:
-        return {
-            "state": STATUS_ERROR,
-            "message": "no resolved URL (need a go2rtc at log level debug)",
-            "resolved_at": None,
-        }
 
-    # A signature that is about to expire must not be written back.
-    if not signature_age_ok(first_seen):
-        return {
-            "state": STATUS_ERROR,
-            "message": "簽名即將過期，未寫入（需要新簽名）",
-            "resolved_at": None,
-        }
+    # Self-heal: when the harvested signature is missing or too old, the
+    # camera cannot be dialled at all, so no fresh signature can ever be
+    # harvested - a deadlock that leaves the camera dark for hours with
+    # only a vague symptom. The Xiaomi cloud source mints a fresh signature
+    # on its own, so write that one and let the next round harvest it.
+    cloud = cloud_source(cam)
+    healing = False
+
+    if not resolved:
+        resolved = cloud
+        healing = True
+        first_seen = None
+    elif not signature_age_ok(first_seen):
+        resolved = cloud
+        healing = True
+        first_seen = None
+
+    if healing:
+        print(f"  (harvested signature unusable, falling back to the cloud "
+              f"source to mint a fresh one)")
 
     resolved = normalize_resolved(resolved, cam)
-    resolved_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(first_seen / 1000))
-    age_min = round((time.time() * 1000 - first_seen) / 60000.0, 1)
+    if first_seen:
+        resolved_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(first_seen / 1000))
+        age_min = round((time.time() * 1000 - first_seen) / 60000.0, 1)
+    else:
+        resolved_at = None
+        age_min = None
 
     payload = {
         "state": STATUS_OK,
@@ -263,25 +285,66 @@ def refresh(cfg, dry_run=False):
         "source_order": "resolved -> cloud" + (" -> bridge" if cfg.get("bridge_source") else ""),
     }
 
+    if healing:
+        payload["message"] = "簽名已失效，已改用雲端來源重新簽章"
+        payload["state"] = STATUS_WARN
+        payload["healed"] = True
+    elif age_min is not None and age_min >= SIGNATURE_WARN_MINUTES:
+        # The signature still works but will die soon. Say so before the
+        # camera goes dark instead of after.
+        payload["state"] = STATUS_WARN
+        payload["message"] = f"簽名即將過期 ({age_min:.0f} 分鐘)，等待新簽名"
+
     if dry_run:
         payload["message"] += " (dry-run, nothing written)"
         return payload
 
-    cloud = cloud_source(cam)
     bridge = cfg.get("bridge_source")
     results = []
     ok = True
     for inst in instances:
-        sources = [resolved, cloud]
-        if bridge:
-            sources.append(bridge)
+        if inst.get("tutk_owner"):
+            # The owner dials the camera directly and also transcodes the
+            # HEVC source to H264, so browsers can decode the picture.
+            # Only ONE direct TUTK source. The camera accepts a single
+            # TUTK session, so a second direct dial (the cloud source)
+            # fights the owner for the camera connection.
+            sources = [resolved]
+            h264 = inst.get("h264_source")
+            if h264:
+                sources.append(h264)
+        else:
+            # Every other instance pulls the picture from the owner over
+            # RTSP. It must not dial the camera itself.
+            sources = [inst.get("pull_from") or resolved]
+            h264 = inst.get("h264_source")
+            if h264:
+                sources.append(h264)
         status, body = put_stream(inst["api"], inst["stream"], sources)
         results.append(f"{inst['name']}:{status}")
         if status != 200:
             ok = False
             payload["message"] = f"部分實例寫入失敗 ({', '.join(results)})"
 
-    payload["state"] = STATUS_OK if ok else STATUS_ERROR
+        # PUT /api/streams rebuilds the stream object, which detaches the
+        # preload consumer that was keeping the camera warm. Re-apply the
+        # preload right after the write, otherwise the next browser view
+        # has to pay the full TUTK dial + probe cost again.
+        preload = inst.get("preload") or {}
+        for pstream, pquery in preload.items():
+            q = urllib.parse.urlencode(pquery, doseq=True)
+            st, _ = http(
+                "PUT",
+                f"{inst['api']}/api/preload?src={urllib.parse.quote(pstream)}&{q}",
+            )
+            if st != 200:
+                ok = False
+                payload["message"] = f"preload 套用失敗 ({inst['name']}/{pstream}:{st})"
+
+    if not ok:
+        payload["state"] = STATUS_ERROR
+    elif payload["state"] != STATUS_WARN:
+        payload["state"] = STATUS_OK
     payload["instances"] = ", ".join(results)
     return payload
 
@@ -335,8 +398,10 @@ def publish_mqtt(cfg, payload, probe=True):
         # Without a value_template Home Assistant uses the whole JSON payload as
         # the state. The template splits it into a plain state plus attributes.
         "value_template": "{{ value_json.state }}",
-        "icon": "mdi:cloud-check-outline" if payload.get("state") == STATUS_OK
-                else "mdi:cloud-alert-outline",
+        "icon": {
+            STATUS_OK: "mdi:cloud-check-outline",
+            STATUS_WARN: "mdi:cloud-alert-outline",
+        }.get(payload.get("state"), "mdi:cloud-alert-outline"),
         "device": {
             "identifiers": ["xiaomi_offline"],
             "name": "小米攝影機",

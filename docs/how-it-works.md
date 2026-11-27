@@ -64,6 +64,63 @@ the same signature again on every reconnect, so "time since the last dial" is
 always zero. Track the first time each signature appeared in the log instead
 (group by `client_private`).
 
+### The deadlock, and the self-heal
+
+Harvesting the signature depends on go2rtc successfully dialling the camera.
+When the signature dies, the dial fails, so no fresh signature ever appears in
+the log, so the harvest stays empty. The camera is then dark for hours and the
+only symptom is "no picture" - the refresher cannot tell a dead signature from
+a broken setup.
+
+The refresher therefore falls back to the **cloud** source when the harvested
+signature is missing or older than 90 minutes. The cloud source mints a fresh
+signature by itself, so the camera comes back and the next round harvests the
+new signature normally.
+
+The status sensor reports three states:
+
+| state   | meaning                                                       |
+|---------|---------------------------------------------------------------|
+| `ok`    | the signature is fresh and every instance accepted the write  |
+| `warn`  | the signature is healing (cloud fallback) or is about to die   |
+| `error` | an instance rejected the write, or a preload could not be set |
+
+`warn` appears **before** the camera goes dark, so a signature that is about
+to expire is visible in Home Assistant instead of showing up later as a
+mysterious outage.
+
+### One TUTK owner
+
+The camera accepts a single TUTK session. Only the instance marked
+`"tutk_owner": true` may dial it directly; every other instance pulls the
+picture over RTSP from that owner. Two direct dials fight each other for the
+camera and both end up failing.
+
+### The config file is written back by go2rtc
+
+`PUT /api/streams` does not only change the running stream: go2rtc also
+**patches its own YAML config** through `pkg/yaml.Patch`. That patcher cannot
+handle a sequence whose items sit at the same indent as their key:
+
+```yaml
+streams:
+  xiaomi_cam:        # <-- this form breaks the patcher
+  - rtsp://...
+```
+
+With that layout every `PUT /api/streams` fails with
+`yaml: line N: did not find expected key` and the stream can never be
+updated. Indent the sequence items by two extra spaces:
+
+```yaml
+streams:
+  xiaomi_cam:
+    - rtsp://...
+```
+
+go2rtc rewrites the file on every write, so the indentation has to be right
+from the start.
+
 ## Two-way talk
 
 Talk-back rides the same P2P session and the same session key as the video, so
