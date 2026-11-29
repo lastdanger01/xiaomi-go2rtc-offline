@@ -45,6 +45,9 @@ import argparse
 import datetime
 import json
 import os
+import re
+import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -74,25 +77,56 @@ SIGNATURE_MAX_MINUTES = 90
 # --------------------------------------------------------------------------
 # config
 # --------------------------------------------------------------------------
+def load_camera_set(cfg):
+    """Return a list of {"camera": {...}, "instances": [...]}.
+
+    A single camera uses the flat legacy layout:
+        {"camera": {...}, "instances": [...]}
+    Several cameras use:
+        {"cameras": [{"camera": {...}, "instances": [...]}, ...]}
+    Every camera owns its own TUTK/CS2 session, so the cameras never
+    compete with each other - only two direct consumers of the SAME
+    camera would.
+    """
+    if cfg.get("cameras"):
+        out = []
+        for entry in cfg["cameras"]:
+            out.append({
+                "camera": entry["camera"],
+                "instances": entry.get("instances") or [],
+            })
+        return out
+    return [{"camera": cfg["camera"], "instances": cfg.get("instances") or []}]
+
+
 def load_config(path):
     with open(path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
-    cam = cfg["camera"]
-    for key in ("ip", "did", "model", "user_id"):
-        if not cam.get(key):
-            raise ValueError(f"config: camera.{key} is required")
-    if not cfg.get("instances"):
-        raise ValueError("config: at least one instance is required")
-    for inst in cfg["instances"]:
-        for key in ("name", "api", "rtsp", "stream"):
-            if not inst.get(key):
-                raise ValueError(f"config: instance {inst.get('name')!r} missing {key}")
+    for entry in load_camera_set(cfg):
+        cam = entry["camera"]
+        for key in ("ip", "did", "model", "user_id"):
+            if not cam.get(key):
+                raise ValueError(f"config: camera.{key} is required")
+        if not entry["instances"]:
+            raise ValueError(f"config: camera {cam['ip']} needs at least one instance")
+        for inst in entry["instances"]:
+            for key in ("name", "api", "stream"):
+                if not inst.get(key):
+                    raise ValueError(
+                        f"config: instance {inst.get('name')!r} missing {key}")
+            # "rtsp" is only needed to trigger a direct dial, so only the
+            # TUTK/CS2 owner must provide it.
+            if inst.get("tutk_owner") and not inst.get("rtsp"):
+                raise ValueError(
+                    f"config: owner instance {inst.get('name')!r} missing rtsp")
     return cfg
 
 
-def cloud_source(cam, transport="tcp"):
+def cloud_source(cam, transport=None):
     """The cloud source: needs the WAN, but can mint a fresh signature."""
+    if transport is None:
+        transport = cam.get("transport", "tcp")
     return (
         f"xiaomi://{cam['user_id']}:cn@{cam['ip']}"
         f"?did={cam['did']}&model={cam['model']}&transport={transport}"
@@ -113,45 +147,161 @@ def http(method, url, timeout=25):
         return None, f"{type(e).__name__}: {str(e)[:120]}"
 
 
-def put_stream(api, name, sources):
-    """Replace a stream's source list. Repeated src= params, not | separated."""
+def current_sources(api, name):
+    """Return the source list go2rtc currently has for a stream."""
+    status, body = http("GET", f"{api}/api/streams")
+    if status != 200:
+        return None
+    try:
+        data = json.loads(body)
+    except Exception:
+        return None
+    item = data.get(name)
+    if item is None:
+        return None
+    out = []
+    for prod in item.get("producers") or []:
+        url = prod.get("url") or ""
+        if url:
+            out.append(url)
+    return out or None
+
+
+def put_stream_if_changed(api, name, sources):
+    """Only rewrite a stream when its source list really changed.
+
+    Every PUT rebuilds the stream object, which detaches the running
+    producer. The ffmpeg transcode then loses its input and needs a full
+    timeout to recover, so the picture hiccups on every refresh even when
+    the signature is still perfectly good.
+    """
+    cur = current_sources(api, name)
+    if cur is not None and set(cur) == set(sources):
+        return 200, "unchanged"
+    return put_stream(api, name, sources)
+
+
+def put_stream(api, name, sources, retries=4):
+    """Replace a stream's source list. Repeated src= params, not | separated.
+
+    go2rtc rewrites its own YAML file on every stream change, and that
+    rewrite races with the next write. When the two collide, the API
+    answers 400 with "yaml: line 10: did not find expected key" even
+    though the config on disk is fine. A short retry clears it.
+    """
     q = "name=" + urllib.parse.quote(name)
     for s in sources:
         q += "&src=" + urllib.parse.quote(s, safe="")
-    return http("PUT", f"{api}/api/streams?{q}")
+    url = f"{api}/api/streams?{q}"
+    last = (None, "")
+    for attempt in range(retries):
+        status, body = http("PUT", url)
+        if status == 200:
+            return status, body
+        last = (status, body)
+        if status != 400:
+            break
+        time.sleep(1.5 * (attempt + 1))
+    return last
 
 
 # --------------------------------------------------------------------------
 # harvest
 # --------------------------------------------------------------------------
+def have_ffprobe():
+    """Is ffprobe available? Not every host has it (a bare container does
+    not), and the refresher must still be able to pull the stream."""
+    return shutil.which("ffprobe") is not None
+
+
+def rtsp_describe(rtsp_base, stream, timeout=15):
+    """DESCRIBE an RTSP stream with plain sockets and return (status, sdp).
+
+    This is the fallback for hosts without ffprobe. Pulling the stream is
+    what makes go2rtc dial the camera, and a DESCRIBE is enough to do that
+    - the media does not have to flow.
+    """
+    parts = urllib.parse.urlsplit(rtsp_base)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or 554
+    path = f"/{stream}"
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+    except Exception:
+        return None, ""
+    try:
+        sock.settimeout(timeout)
+        req = (
+            f"DESCRIBE rtsp://{host}:{port}{path} RTSP/1.0\r\n"
+            "CSeq: 1\r\n"
+            "Accept: application/sdp\r\n"
+            "User-Agent: xiaomi-go2rtc-offline\r\n\r\n"
+        )
+        sock.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        m = re.search(rb"Content-Length:\s*(\d+)", head, re.I)
+        want = int(m.group(1)) if m else 0
+        body = rest
+        while len(body) < want:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            body += chunk
+        status = head.decode(errors="replace").split("\r\n")[0]
+        return status, body[:want].decode(errors="replace")
+    except Exception:
+        return None, ""
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def sdp_codecs(sdp):
+    """Return the codec names listed in an SDP body."""
+    return re.findall(r"a=rtpmap:\d+\s+([^/]+)/\d+", sdp or "")
+
+
 def trigger_dial(rtsp_base, stream, timeout=45):
     """Pull the stream so go2rtc resolves a fresh signature and logs it."""
 
     def pull():
-        try:
-            subprocess.run(
-                [
-                    "ffprobe", "-v", "error", "-rtsp_transport", "tcp",
-                    "-i", f"{rtsp_base}/{stream}",
-                    "-show_entries", "stream=codec_name", "-of", "csv=p=0",
-                ],
-                timeout=timeout,
-                capture_output=True,
-            )
-        except Exception:
-            pass
+        if have_ffprobe():
+            try:
+                subprocess.run(
+                    [
+                        "ffprobe", "-v", "error", "-rtsp_transport", "tcp",
+                        "-i", f"{rtsp_base}/{stream}",
+                        "-show_entries", "stream=codec_name",
+                        "-of", "csv=p=0",
+                    ],
+                    timeout=timeout,
+                    capture_output=True,
+                )
+                return
+            except Exception:
+                pass
+        # No ffprobe on this host: pull the stream with plain sockets.
+        rtsp_describe(rtsp_base, stream, timeout=timeout)
 
     threading.Thread(target=pull, daemon=True).start()
     time.sleep(10)
 
 
-def harvest(api):
+def harvest(api, cam=None):
     """Return (resolved_url, timestamp_ms, first_seen_ms) from the go2rtc log.
 
-    The last "xiaomi: dial" line holds the newest signature. The signature
-    expires on its own, so we also track when each signature first showed
-    up in the log - that is the real age of the signature, not the age of
-    the last dial attempt.
+    The go2rtc log is shared by every stream on the instance, so it can
+    contain "xiaomi: dial" lines for a DIFFERENT camera. Taking the last
+    line blindly mixes credentials between cameras (a cs2 signature from
+    one camera injected into another camera's stream -> no signal).
     """
     _, log = http("GET", f"{api}/api/log")
     best = None
@@ -167,6 +317,13 @@ def harvest(api):
         msg = str(d.get("message", ""))
         if "xiaomi: dial" in msg and "client_private" in msg:
             raw = msg.split("xiaomi: dial ", 1)[1].strip()
+            if cam:
+                parts0 = urllib.parse.urlsplit(raw)
+                if parts0.hostname != cam["ip"]:
+                    continue  # belongs to another camera
+                qd = {k: v[0] for k, v in urllib.parse.parse_qs(parts0.query).items()}
+                if qd.get("did") not in (None, "", cam.get("did")):
+                    continue  # credentials of another device
             ts = d.get("time", 0)
             key = raw.split("client_private=", 1)[-1].split("&", 1)[0]
             first_seen.setdefault(key, ts)
@@ -185,11 +342,19 @@ def harvest(api):
 
 def normalize_resolved(url, cam):
     """Keep the resolved URL pointing at the camera we are configured for."""
+    transport = cam.get("transport", "tcp")
     parts = urllib.parse.urlsplit(url)
     if parts.hostname and parts.hostname != cam["ip"]:
         q = {k: v[0] for k, v in urllib.parse.parse_qs(parts.query).items()}
-        q["transport"] = "tcp"
+        q["transport"] = transport
         return f"xiaomi://{cam['ip']}?{urllib.parse.urlencode(q)}"
+    if parts.hostname == cam["ip"]:
+        # The harvested signature carries whatever transport the last dial
+        # used. A cs2 camera only answers over UDP, so force the right one.
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(parts.query).items()}
+        if q.get("transport") != transport:
+            q["transport"] = transport
+            return f"xiaomi://{cam['ip']}?{urllib.parse.urlencode(q)}"
     return url
 
 
@@ -207,32 +372,112 @@ def signature_age_ok(resolved_at_ms, max_age_minutes=SIGNATURE_MAX_MINUTES):
     return age_min < max_age_minutes
 
 
-def probe_stream(cfg):
+def probe_stream(cfg, camera_index=0):
     """Check that the camera actually delivers a stream right now."""
-    inst = cfg["instances"][0]
-    try:
-        out = subprocess.run(
-            [
-                "ffprobe", "-v", "error", "-rtsp_transport", "tcp",
-                "-i", f"{inst['rtsp']}/{inst['stream']}",
-                "-show_entries", "stream=codec_name,width,height",
-                "-of", "csv=p=0",
-            ],
-            timeout=45, capture_output=True, text=True,
-        )
-        streams = [s for s in out.stdout.strip().split("\n") if s]
-        return "; ".join(streams) or None
-    except Exception:
+    entries = load_camera_set(cfg)
+    entry = entries[camera_index] if camera_index < len(entries) else entries[0]
+    inst = entry["instances"][0]
+    if have_ffprobe():
+        try:
+            out = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-rtsp_transport", "tcp",
+                    "-i", f"{inst['rtsp']}/{inst['stream']}",
+                    "-show_entries", "stream=codec_name,width,height",
+                    "-of", "csv=p=0",
+                ],
+                timeout=45, capture_output=True, text=True,
+            )
+            streams = [s for s in out.stdout.strip().split("\n") if s]
+            return "; ".join(streams) or None
+        except Exception:
+            return None
+    status, sdp = rtsp_describe(inst["rtsp"], inst["stream"], timeout=20)
+    if not status or "200" not in status:
         return None
+    codecs = sdp_codecs(sdp)
+    return "; ".join(codecs) or None
 
 
 # --------------------------------------------------------------------------
 # refresh
 # --------------------------------------------------------------------------
 def refresh(cfg, dry_run=False):
-    cam = cfg["camera"]
-    instances = cfg["instances"]
+    """Refresh every configured camera and merge the results."""
+    camera_set = load_camera_set(cfg)
+    payloads = []
+    for entry in camera_set:
+        payloads.append(refresh_camera(entry["camera"], entry["instances"], cfg,
+                                        dry_run=dry_run))
 
+    states = [p["state"] for p in payloads]
+    if STATUS_ERROR in states:
+        state = STATUS_ERROR
+    elif STATUS_WARN in states:
+        state = STATUS_WARN
+    else:
+        state = STATUS_OK
+
+    payload = {
+        "state": state,
+        "message": " | ".join(p["message"] for p in payloads),
+        "instances": ", ".join(p.get("instances", "") for p in payloads),
+        "cameras": [
+            {
+                "camera_ip": p.get("camera_ip"),
+                "state": p.get("state"),
+                "message": p.get("message"),
+                "resolved_at": p.get("resolved_at"),
+                "age_minutes": p.get("age_minutes"),
+                "instances": p.get("instances"),
+            }
+            for p in payloads
+        ],
+    }
+    if len(payloads) == 1:
+        payload.update({k: v for k, v in payloads[0].items()
+                        if k not in ("state", "message", "instances")})
+    return payload
+
+
+def heal_and_reharvest(cam, instances):
+    """Force a fresh signature and harvest it within the same round.
+
+    go2rtc logs a resolved URL only when it actually dials the camera.
+    Writing the cloud source is what makes it dial again, and the fresh
+    signature shows up in the log only AFTER that dial. Harvesting before
+    the write therefore finds the stale signature, and the camera is left
+    with the cloud source alone - which needs the WAN - until the next
+    timer round. That is how .158 lost its offline capability.
+    """
+    cloud = cloud_source(cam)
+    for inst in instances:
+        if not inst.get("tutk_owner"):
+            continue
+        # Force the write. A conditional write would skip the rebuild that
+        # makes go2rtc dial again, and without that dial no fresh
+        # signature is ever minted.
+        status, _ = put_stream(inst["api"], inst["stream"], [cloud])
+        if status != 200:
+            print(f"  (heal: writing the cloud source to {inst['name']} "
+                  f"failed: {status})")
+            return None
+    for inst in instances:
+        if inst.get("tutk_owner"):
+            trigger_dial(inst["rtsp"], inst["stream"])
+    best = (0, None, None, 0)
+    for inst in instances:
+        resolved, ts, seen = harvest(inst["api"], cam=cam)
+        if resolved and ts and ts > best[0]:
+            best = (ts, resolved, inst["name"], seen)
+    ts, resolved, label, first_seen = best
+    if not resolved or not signature_age_ok(first_seen):
+        print("  (heal: no fresh signature in the log yet)")
+        return None
+    return resolved, ts, first_seen, label
+
+
+def refresh_camera(cam, instances, cfg, dry_run=False):
     best = (0, None, None, 0)
     for inst in instances:
         # Only the TUTK owner may open a direct TUTK connection to the
@@ -240,7 +485,7 @@ def refresh(cfg, dry_run=False):
         # direct dial would fight the owner for it.
         if inst.get("tutk_owner"):
             trigger_dial(inst["rtsp"], inst["stream"])
-        resolved, ts, seen = harvest(inst["api"])
+        resolved, ts, seen = harvest(inst["api"], cam=cam)
         if resolved and ts and ts > best[0]:
             best = (ts, resolved, inst["name"], seen)
 
@@ -266,6 +511,18 @@ def refresh(cfg, dry_run=False):
     if healing:
         print(f"  (harvested signature unusable, falling back to the cloud "
               f"source to mint a fresh one)")
+        # The cloud source is written further down, and go2rtc only logs a
+        # resolved URL when it dials the camera. So the fresh signature
+        # appears AFTER that write. Harvest once more here, otherwise the
+        # camera keeps only the cloud source - which needs the WAN - and
+        # the offline capability is lost until the next timer round.
+        if not dry_run:
+            healed = heal_and_reharvest(cam, instances)
+            if healed:
+                resolved, ts, first_seen, label = healed
+                healing = False
+                print(f"  (healed: fresh signature harvested at "
+                      f"{time.strftime('%H:%M:%S', time.localtime(first_seen / 1000))})")
 
     resolved = normalize_resolved(resolved, cam)
     if first_seen:
@@ -309,18 +566,45 @@ def refresh(cfg, dry_run=False):
             # Only ONE direct TUTK source. The camera accepts a single
             # TUTK session, so a second direct dial (the cloud source)
             # fights the owner for the camera connection.
+            # The H264 transcode source must live in its OWN stream.
+            # Pointing it at the same stream it is a source of creates a
+            # self-referencing loop (ffmpeg reads the stream it writes),
+            # which makes go2rtc re-dial the camera every few seconds and
+            # kick the live producer off - the picture stutters.
+            #
+            # The cloud source stays as a SECOND source, not as a
+            # replacement. go2rtc dials the sources in order and only moves
+            # on to the next one when the previous one fails. So the
+            # resolved (signed) source is still the one that is used, and
+            # the cloud source is only reached when the signature has
+            # expired and the camera rejects the auth.
+            #
+            # Without the cloud fallback the camera goes dark for good: a
+            # rejected signature can never be harvested again (harvesting
+            # needs a successful dial), so nothing can ever replace it.
+            # That deadlock is what left .158 black on 2026-11-29.
             sources = [resolved]
+            if cloud and cloud != resolved:
+                sources.append(cloud)
             h264 = inst.get("h264_source")
             if h264:
-                sources.append(h264)
+                h264_name = inst.get("h264_stream") or (inst["stream"] + "_h264")
+                status, body = put_stream_if_changed(inst["api"], h264_name, [h264])
+                results.append(f"{h264_name}:{status}")
+                if status != 200:
+                    ok = False
         else:
             # Every other instance pulls the picture from the owner over
             # RTSP. It must not dial the camera itself.
             sources = [inst.get("pull_from") or resolved]
             h264 = inst.get("h264_source")
             if h264:
-                sources.append(h264)
-        status, body = put_stream(inst["api"], inst["stream"], sources)
+                h264_name = inst.get("h264_stream") or (inst["stream"] + "_h264")
+                status, body = put_stream_if_changed(inst["api"], h264_name, [h264])
+                results.append(f"{h264_name}:{status}")
+                if status != 200:
+                    ok = False
+        status, body = put_stream_if_changed(inst["api"], inst["stream"], sources)
         results.append(f"{inst['name']}:{status}")
         if status != 200:
             ok = False
@@ -333,13 +617,23 @@ def refresh(cfg, dry_run=False):
         preload = inst.get("preload") or {}
         for pstream, pquery in preload.items():
             q = urllib.parse.urlencode(pquery, doseq=True)
-            st, _ = http(
-                "PUT",
-                f"{inst['api']}/api/preload?src={urllib.parse.quote(pstream)}&{q}",
-            )
+            url = f"{inst['api']}/api/preload?src={urllib.parse.quote(pstream)}&{q}"
+            st, _ = http("PUT", url)
             if st != 200:
-                ok = False
-                payload["message"] = f"preload 套用失敗 ({inst['name']}/{pstream}:{st})"
+                # The preload consumer attaches to a producer that the
+                # previous PUT just rebuilt, so it can fail with 500 while
+                # the producer is still starting. One short retry is enough.
+                time.sleep(2)
+                st, _ = http("PUT", url)
+            if st != 200:
+                # A preload is only a warm-up optimisation: it keeps the
+                # camera dialed so the first viewer does not pay the
+                # TUTK/CS2 handshake. Failing to preload is not fatal -
+                # the stream still works, it just costs a dial on demand.
+                payload.setdefault("preload_warnings", []).append(
+                    f"{inst['name']}/{pstream}:{st}")
+                payload["message"] = (
+                    f"preload 套用失敗 ({inst['name']}/{pstream}:{st})")
 
     if not ok:
         payload["state"] = STATUS_ERROR
@@ -439,6 +733,39 @@ def publish_mqtt(cfg, payload, probe=True):
                 break
 
     client.publish(STATE_TOPIC, state_json, qos=1, retain=True)
+
+    # One extra topic per camera, so a multi-camera setup can be watched
+    # per device instead of only as a merged summary.
+    for cam_info in payload.get("cameras") or []:
+        ip = cam_info.get("camera_ip")
+        if not ip:
+            continue
+        cam_state = json.dumps(
+            {
+                "state": cam_info.get("state"),
+                "attributes": {
+                    "message": cam_info.get("message"),
+                    "resolved_at": cam_info.get("resolved_at"),
+                    "age_minutes": cam_info.get("age_minutes"),
+                    "instances": cam_info.get("instances"),
+                    "camera_ip": ip,
+                },
+            },
+            ensure_ascii=False,
+        )
+        if len(cam_state) > 250:
+            cam_state = json.dumps(
+                {
+                    "state": cam_info.get("state"),
+                    "attributes": {
+                        "message": cam_info.get("message"),
+                        "camera_ip": ip,
+                    },
+                },
+                ensure_ascii=False,
+            )
+        client.publish(f"{STATE_TOPIC}/camera/{ip}", cam_state, qos=1, retain=True)
+
     time.sleep(1)
     client.disconnect()
     return True

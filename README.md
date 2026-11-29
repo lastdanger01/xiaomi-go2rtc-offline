@@ -49,10 +49,55 @@ later fallback because it can obtain a new signature once the WAN returns.
 - go2rtc **1.9.13+** (the Xiaomi `miss` protocol and its backchannel landed in
   v1.9.13; tested on 1.9.15)
 - `ffmpeg` and `ffprobe` on the host running go2rtc
+  (the refresher falls back to a plain-socket RTSP `DESCRIBE` when `ffprobe`
+  is missing, so a bare container still works)
 - Python 3.8+
 - The camera reachable on the LAN
 
-## Setup
+## Quick start
+
+The setup wizard does the whole thing: it logs the Xiaomi account into
+go2rtc, lists the cameras of that account, writes the refresher config and
+installs the schedule.
+
+On a Linux host that runs go2rtc:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/lastdanger01/xiaomi-go2rtc-offline/master/deploy/install.sh | bash
+```
+
+The installer clones this repo, drops the refresher and the wizard into
+`~/.config/xiaomi-go2rtc-offline/`, installs a systemd timer (or a crontab
+entry) and then starts the wizard.
+
+You will be asked for:
+
+- the Xiaomi account and password
+- which camera to use
+
+The camera's IP, device id and model are read back from go2rtc, so normally
+you only have to pick the camera from a list. If the camera is reachable on
+a different address than the cloud reports, enter that address instead and
+the device id and model are still filled in for you.
+
+The password is only sent to go2rtc's own Xiaomi login endpoint. It is never
+written to disk by the wizard.
+
+### Inside Home Assistant
+
+To install it on a Home Assistant host without touching the HA
+configuration, run this from the SSH add-on:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/lastdanger01/xiaomi-go2rtc-offline/master/deploy/install_ha.sh)"
+```
+
+It writes `/config/xiaomi-go2rtc-offline/`, fills in the camera addressing
+from the go2rtc add-on, and appends an automation to `/config/automations.yaml`
+that runs the refresher every 15 minutes. The original `automations.yaml` is
+backed up first.
+
+## Manual setup
 
 ### 1. Point go2rtc at the camera
 

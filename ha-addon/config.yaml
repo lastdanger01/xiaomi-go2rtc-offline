@@ -1,0 +1,46 @@
+name: Xiaomi go2rtc offline
+version: "1.0.0"
+slug: xiaomi_go2rtc_offline
+description: 讓小米攝影機在沒有外網時也能看：自動刷新 go2rtc 的簽章來源，並發布狀態到 MQTT
+description | 繁體中文: 讓小米攝影機在沒有外網時也能看：自動刷新 go2rtc 的簽章來源，並發布狀態到 MQTT
+url: https://github.com/lastdanger01/xiaomi-go2rtc-offline
+arch:
+  - aarch64
+  - amd64
+  - armhf
+  - armv7
+  - i386
+init: false
+startup: services
+boot: auto
+homeassistant_api: true
+hassio_api: true
+host_network: true
+map:
+  - config:rw
+  - ssl:ro
+options:
+  go2rtc_api: "http://a889bffc_go2rtc:1984"
+  camera_ip: ""
+  camera_did: ""
+  camera_model: ""
+  camera_user_id: ""
+  stream_name: ""
+  refresh_minutes: 15
+  mqtt_host: ""
+  mqtt_port: 1883
+  mqtt_username: ""
+  mqtt_password: ""
+schema:
+  go2rtc_api: str
+  camera_ip: str
+  camera_did: str
+  camera_model: str
+  camera_user_id: str
+  stream_name: str?
+  refresh_minutes: int
+  mqtt_host: str?
+  mqtt_port: int
+  mqtt_username: str?
+  mqtt_password: password?
+image: ghcr.io/lastdanger01/xiaomi-go2rtc-offline-{arch}
