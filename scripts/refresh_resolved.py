@@ -269,8 +269,12 @@ def sdp_codecs(sdp):
     return re.findall(r"a=rtpmap:\d+\s+([^/]+)/\d+", sdp or "")
 
 
-def trigger_dial(rtsp_base, stream, timeout=45):
-    """Pull the stream so go2rtc resolves a fresh signature and logs it."""
+def trigger_dial(rtsp_base, stream, timeout=45, settle=10):
+    """Pull the stream so go2rtc resolves a fresh signature and logs it.
+
+    ``settle`` is how long to wait after starting the pull. Set it to 0
+    when the caller polls for the result itself.
+    """
 
     def pull():
         if have_ffprobe():
@@ -292,7 +296,8 @@ def trigger_dial(rtsp_base, stream, timeout=45):
         rtsp_describe(rtsp_base, stream, timeout=timeout)
 
     threading.Thread(target=pull, daemon=True).start()
-    time.sleep(10)
+    if settle:
+        time.sleep(settle)
 
 
 def harvest(api, cam=None):
@@ -449,6 +454,12 @@ def heal_and_reharvest(cam, instances):
     the write therefore finds the stale signature, and the camera is left
     with the cloud source alone - which needs the WAN - until the next
     timer round. That is how .158 lost its offline capability.
+
+    The dial is not instant: writing the source and having go2rtc resolve
+    and log the new URL took over 15 seconds in practice, while a single
+    harvest looks at the log once. Reading it too early means the fresh
+    signature is missed and the camera stays degraded. So the harvest is
+    repeated until a signature NEWER than the write shows up.
     """
     cloud = cloud_source(cam)
     for inst in instances:
@@ -462,19 +473,31 @@ def heal_and_reharvest(cam, instances):
             print(f"  (heal: writing the cloud source to {inst['name']} "
                   f"failed: {status})")
             return None
+
+    written_at = int(time.time() * 1000)
+
+    # Pull the stream, so go2rtc dials the camera now rather than later.
     for inst in instances:
         if inst.get("tutk_owner"):
-            trigger_dial(inst["rtsp"], inst["stream"])
+            trigger_dial(inst["rtsp"], inst["stream"], settle=0)
+
+    # Wait for a signature that is newer than the write. The dial can take
+    # 15-20 seconds, so poll instead of reading the log once.
+    deadline = time.time() + 90
     best = (0, None, None, 0)
-    for inst in instances:
-        resolved, ts, seen = harvest(inst["api"], cam=cam)
-        if resolved and ts and ts > best[0]:
-            best = (ts, resolved, inst["name"], seen)
-    ts, resolved, label, first_seen = best
-    if not resolved or not signature_age_ok(first_seen):
-        print("  (heal: no fresh signature in the log yet)")
-        return None
-    return resolved, ts, first_seen, label
+    while time.time() < deadline:
+        best = (0, None, None, 0)
+        for inst in instances:
+            resolved, ts, seen = harvest(inst["api"], cam=cam)
+            if resolved and ts and ts > best[0]:
+                best = (ts, resolved, inst["name"], seen)
+        ts, resolved, label, first_seen = best
+        if resolved and ts and ts >= written_at and signature_age_ok(first_seen):
+            return resolved, ts, first_seen, label
+        time.sleep(5)
+
+    print("  (heal: no fresh signature in the log yet)")
+    return None
 
 
 def refresh_camera(cam, instances, cfg, dry_run=False):
