@@ -73,15 +73,26 @@ entry) and then starts the wizard.
 You will be asked for:
 
 - the Xiaomi account and password
-- which camera to use
+- which cameras to use
 
 The camera's IP, device id and model are read back from go2rtc, so normally
-you only have to pick the camera from a list. If the camera is reachable on
-a different address than the cloud reports, enter that address instead and
-the device id and model are still filled in for you.
+you only have to pick the cameras from a list. **Several cameras can be
+picked**: answer with the numbers separated by commas (`1,3`) or with `all`
+for every camera of the account. If a camera is reachable on a different
+address than the cloud reports, enter that address instead and the device id
+and model are still filled in for you.
 
 The password is only sent to go2rtc's own Xiaomi login endpoint. It is never
 written to disk by the wizard.
+
+Every camera gets its own config entry, because each of them needs its own
+signature. The stream name is derived from the device id
+(`xiaomi_cam<did>`), because a camera changes its IP over time and a name
+built from the IP would follow it.
+
+A camera that go2rtc already serves keeps its stream: the wizard finds it by
+device id and leaves it alone, so no second direct connection is opened to a
+camera that only accepts one.
 
 ### Inside Home Assistant
 
@@ -96,6 +107,20 @@ It writes `/config/xiaomi-go2rtc-offline/`, fills in the camera addressing
 from the go2rtc add-on, and appends an automation to `/config/automations.yaml`
 that runs the refresher every 15 minutes. The original `automations.yaml` is
 backed up first.
+
+Several cameras can be configured: give the addresses separated by spaces or
+commas, and the installer fills in the device id and model of each one.
+
+The add-on itself reads the `cameras` option, which holds a JSON list:
+
+```json
+[{"ip":"192.168.31.158","did":"309483277","model":"chuangmi.camera.ipc019","user_id":"1793992516"},
+ {"ip":"192.168.31.161","did":"259917631","model":"mijia.camera.v3","user_id":"1793992516","stream":"xiaomi_cam161"}]
+```
+
+The single-camera options (`camera_ip`, `camera_did`, `camera_model`,
+`camera_user_id`, `stream_name`) still work and are used when `cameras` is
+empty.
 
 ## Manual setup
 
@@ -130,6 +155,40 @@ The config holds **addressing only** - camera IP, device id, model, account id
 and the go2rtc instances to update. It holds no secrets: the resolved URL is
 harvested from the go2rtc debug log at runtime and pushed straight back into
 the running instances, so it is never written to disk.
+
+### Several cameras
+
+For an account with more than one camera, use the list layout:
+
+```bash
+cp config.example.multi.json ~/.config/xiaomi-go2rtc-offline/config.json
+```
+
+```json
+{
+  "cameras": [
+    {
+      "camera": {"ip": "192.168.0.100", "did": "000000000",
+                 "model": "chuangmi.camera.ipc019",
+                 "user_id": "0000000000", "transport": "tcp"},
+      "instances": [{"name": "go2rtc-main", "api": "http://127.0.0.1:1984",
+                     "rtsp": "rtsp://127.0.0.1:8554",
+                     "stream": "xiaomi_cam000000000", "tutk_owner": true}]
+    },
+    {
+      "camera": {"ip": "192.168.0.101", "did": "111111111",
+                 "model": "mijia.camera.v3",
+                 "user_id": "0000000000", "transport": "udp"},
+      "instances": [{"name": "go2rtc-main", "api": "http://127.0.0.1:1984",
+                     "rtsp": "rtsp://127.0.0.1:8554",
+                     "stream": "xiaomi_cam111111111", "tutk_owner": true}]
+    }
+  ]
+}
+```
+
+Every camera carries its own `instances`, because each of them needs its own
+signature. The single-camera layout above keeps working unchanged.
 
 ### 3. Run it once
 

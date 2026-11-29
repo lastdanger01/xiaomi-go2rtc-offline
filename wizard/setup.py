@@ -27,6 +27,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -199,76 +200,182 @@ def list_cameras(api, user_id):
     return out
 
 
-def pick_camera(cameras, wanted_ip):
-    if wanted_ip:
-        for c in cameras:
-            if c["ip"] == wanted_ip:
-                return c
-        # The camera is reachable on another address than the cloud reports.
-        # Keep the cloud device id and model, but use the local address.
-        for c in cameras:
-            if c["did"] == wanted_ip:
-                return c
-        log(f"  雲端清單裡沒有 {wanted_ip}，將以手動輸入為準")
-        return None
+def parse_selection(raw, cameras):
+    """Turn the answer of the camera question into a list of cameras.
+
+    The answer is a list of numbers, "1,3" for example, or "all" for every
+    camera. Several cameras can be picked, because a Xiaomi account usually
+    holds more than one camera and every camera needs its own signature.
+    """
+    raw = (raw or "").strip().lower()
+    if raw in ("", "all", "a", "*"):
+        return list(cameras)
+
+    picked = []
+    for part in raw.replace("，", ",").replace(" ", ",").split(","):
+        if not part:
+            continue
+        try:
+            index = int(part)
+        except ValueError:
+            fail(f"無效的選擇: {part}")
+        if index < 1 or index > len(cameras):
+            fail(f"無效的選擇: {part}")
+        if cameras[index - 1] not in picked:
+            picked.append(cameras[index - 1])
+    if not picked:
+        fail(f"無效的選擇: {raw}")
+    return picked
+
+
+def pick_cameras(cameras, wanted_ips):
+    """Return the cameras the user wants to configure.
+
+    ``wanted_ips`` is a list of addresses, either given on the command line
+    or picked by number. Every camera of the list gets its own entry in the
+    config, because each of them needs its own signature.
+    """
+    if wanted_ips:
+        picked = []
+        for wanted in wanted_ips:
+            match = None
+            for c in cameras:
+                if c["ip"] == wanted:
+                    match = c
+                    break
+            if match is None:
+                # The camera is reachable on another address than the cloud
+                # reports. Keep the cloud device id and model, but use the
+                # local address.
+                for c in cameras:
+                    if c["did"] == wanted:
+                        match = dict(c)
+                        match["ip"] = wanted
+                        break
+            if match is None:
+                log(f"  雲端清單裡沒有 {wanted}，將以手動輸入為準")
+                continue
+            if match not in picked:
+                picked.append(match)
+        return picked
+
     if not cameras:
-        return None
+        return []
+
     log("")
     log("  帳號下的攝影機:")
     for i, c in enumerate(cameras, 1):
         log(f"   {i}. {c['name'] or '(未命名)'}  ip={c['ip']}  did={c['did']}  model={c['model']}")
     log("")
-    raw = ask("要設定哪一台（編號）", "1")
-    try:
-        return cameras[int(raw) - 1]
-    except (ValueError, IndexError):
-        fail(f"無效的選擇: {raw}")
+    log("  可以複選：用逗號分隔編號（例如 1,3），或輸入 all 選全部。")
+    raw = ask("要設定哪幾台（編號）", "all")
+    return parse_selection(raw, cameras)
 
 
 # --------------------------------------------------------------------------
 # step 3 - write the refresher config
 # --------------------------------------------------------------------------
-def stream_name_for(ip):
+def stream_name_for(cam):
+    """Return the go2rtc stream name of one camera.
+
+    The did is used, because a camera changes its IP over time and the name
+    would follow it.
+    """
+    did = cam.get("did")
+    if did:
+        return f"xiaomi_cam{did}"
+    ip = cam.get("ip") or ""
     tail = ip.rsplit(".", 1)[-1]
     return f"xiaomi_cam{tail}" if tail.isdigit() else "xiaomi_cam"
 
 
-def build_config(cam, api, rtsp_base, stream):
-    return {
-        "camera": {
-            "ip": cam["ip"],
-            "did": cam["did"],
-            "model": cam["model"],
-            "user_id": cam["user_id"],
-        },
-        "instances": [
-            {
-                "name": "go2rtc-main",
-                "api": api,
-                "rtsp": rtsp_base,
-                "stream": stream,
-                "tutk_owner": True,
-            }
-        ],
-    }
+def build_config(cams, api, rtsp_base, streams):
+    """Build the refresher config for the selected cameras.
+
+    The multi-camera layout is used as soon as more than one camera is
+    selected. The refresher reads both layouts, so an older config keeps
+    working.
+    """
+    entries = []
+    for cam, stream in zip(cams, streams):
+        entries.append({
+            "camera": {
+                "ip": cam["ip"],
+                "did": cam["did"],
+                "model": cam["model"],
+                "user_id": cam["user_id"],
+                "transport": cam.get("transport", "tcp"),
+            },
+            "instances": [
+                {
+                    "name": "go2rtc-main",
+                    "api": api,
+                    "rtsp": rtsp_base,
+                    "stream": stream,
+                    "tutk_owner": True,
+                }
+            ],
+        })
+
+    if len(entries) == 1:
+        entry = entries[0]
+        return {
+            "camera": entry["camera"],
+            "instances": entry["instances"],
+        }
+    return {"cameras": entries}
+
+
+def existing_streams_by_did(api):
+    """Return the did of every camera go2rtc already serves.
+
+    The name of a stream says nothing about which camera it serves, and a
+    camera changes its IP over time. The did is the stable identity, so it is
+    what the lookup is based on.
+    """
+    status, body = http("GET", f"{api}/api/config")
+    if status != 200:
+        return {}
+    found = {}
+    current = None
+    for line in body.split("\n"):
+        match = re.match(r"^  ([A-Za-z0-9_.-]+):\s*$", line)
+        if match:
+            current = match.group(1)
+            continue
+        if not current or not line.strip().startswith("- "):
+            continue
+        did = re.search(r"[?&]did=(\d+)", line)
+        if did and did.group(1) not in found:
+            found[did.group(1)] = current
+    return found
 
 
 def ensure_stream(api, cam, stream):
-    """Register the camera in go2rtc if it is not there yet."""
+    """Register the camera in go2rtc if it is not there yet.
+
+    A camera go2rtc already serves keeps its stream. The existing stream may
+    carry a resolved signature that another tool maintains, and rewriting it
+    would throw that signature away. It would also open a second direct
+    connection to a camera that only accepts one.
+    """
+    by_did = existing_streams_by_did(api)
+    existing = by_did.get(cam.get("did"))
+    if existing:
+        log(f"  go2rtc 已有這台相機的 stream '{existing}'，沿用現有設定")
+        return existing
+
     cloud = (f"xiaomi://{cam['user_id']}:cn@{cam['ip']}"
              f"?did={cam['did']}&model={cam['model']}")
-    status, body = api_json("GET", f"{api}/api/streams")
-    if status == 200 and isinstance(body, dict) and stream in body:
-        log(f"  go2rtc 已有 stream '{stream}'，沿用現有設定")
-        return
     status, body = api_json(
         "PUT", f"{api}/api/streams",
         {"name": stream, "src": cloud},
     )
     if status == 200:
         log(f"  已在 go2rtc 建立 stream '{stream}'")
-    else:
-        log(f"  建立 stream '{stream}' 失敗 (HTTP {status}): {body}")
+        return stream
+    log(f"  建立 stream '{stream}' 失敗 (HTTP {status}): {body}")
+    return stream
 
 
 def check_log_level(api):
@@ -355,9 +462,11 @@ def main():
                     help="go2rtc API 位址 (預設 http://127.0.0.1:1984)")
     ap.add_argument("--username", help="小米帳號")
     ap.add_argument("--password", help="小米密碼")
-    ap.add_argument("--camera-ip", help="攝影機 IP（雲端回報不同時用這個覆蓋）")
+    ap.add_argument("--camera-ip", action="append", default=[],
+                    help="攝影機 IP（雲端回報不同時用這個覆蓋）。可重複指定多台。")
     ap.add_argument("--rtsp", help="go2rtc RTSP 位址 (預設由 API 位址推導)")
-    ap.add_argument("--stream", help="go2rtc stream 名稱 (預設 xiaomi_cam<最後一段IP>)")
+    ap.add_argument("--stream", action="append", default=[],
+                    help="go2rtc stream 名稱。可重複指定多台，對應 --camera-ip 的順序。")
     ap.add_argument("--config-dir", default=DEFAULT_CONFIG_DIR,
                     help=f"設定目錄 (預設 {DEFAULT_CONFIG_DIR})")
     ap.add_argument("--no-schedule", action="store_true", help="不安裝排程")
@@ -383,9 +492,9 @@ def main():
             fail("go2rtc 沒有任何小米帳號")
         user_id = users[-1]
         cams = list_cameras(api, user_id)
-        cam = pick_camera(cams, args.camera_ip) if (cams or args.camera_ip) else None
+        picked = pick_cameras(cams, args.camera_ip) if (cams or args.camera_ip) else []
         print(f"user_id={user_id}")
-        if cam:
+        for cam in picked:
             print(f"did={cam['did']}")
             print(f"model={cam['model']}")
             print(f"ip={cam['ip']}")
@@ -408,24 +517,26 @@ def main():
     user_id = users[-1]
     log(f"  帳號 ID: {user_id}")
 
-    # --- 2. camera ---
+    # --- 2. cameras ---
     log("")
     log("-- 攝影機 --")
     cameras = list_cameras(api, user_id)
-    cam = pick_camera(cameras, args.camera_ip)
-    if cam is None:
-        ip = args.camera_ip or ask("攝影機 IP")
-        did = ask("裝置 ID (did)")
-        model = ask("型號 (model，例如 chuangmi.camera.ipc019)")
-        cam = {"name": "", "ip": ip, "did": did, "model": model}
-    else:
-        log(f"  選到: {cam['name'] or '(未命名)'}  ip={cam['ip']}  model={cam['model']}")
-        if args.camera_ip and args.camera_ip != cam["ip"]:
-            log(f"  改用你指定的 IP: {args.camera_ip}")
-            cam["ip"] = args.camera_ip
-    cam["user_id"] = user_id
+    picked = pick_cameras(cameras, args.camera_ip)
 
-    stream = args.stream or stream_name_for(cam["ip"])
+    if not picked and args.camera_ip:
+        # The cloud list does not know the camera, so it is set up by hand.
+        for ip in args.camera_ip:
+            did = ask(f"裝置 ID (did) [{ip}]")
+            model = ask(f"型號 (model，例如 chuangmi.camera.ipc019) [{ip}]")
+            picked.append({"name": "", "ip": ip, "did": did, "model": model})
+
+    if not picked:
+        fail("沒有選到任何攝影機")
+
+    for cam in picked:
+        log(f"  選到: {cam['name'] or '(未命名)'}  ip={cam['ip']}  model={cam['model']}")
+        cam["user_id"] = user_id
+
     rtsp_base = args.rtsp
     if not rtsp_base:
         host = urllib.parse.urlsplit(api).hostname or "127.0.0.1"
@@ -435,15 +546,19 @@ def main():
     # --- 3. go2rtc side ---
     log("")
     log("-- go2rtc --")
-    if not args.no_stream:
-        ensure_stream(api, cam, stream)
+    streams = []
+    for index, cam in enumerate(picked):
+        stream = args.stream[index] if index < len(args.stream) else stream_name_for(cam)
+        if not args.no_stream:
+            stream = ensure_stream(api, cam, stream)
+        streams.append(stream)
     check_log_level(api)
 
     # --- 4. config ---
     config_dir = os.path.abspath(os.path.expanduser(args.config_dir))
     os.makedirs(config_dir, exist_ok=True)
     cfg_path = os.path.join(config_dir, CONFIG_NAME)
-    cfg = build_config(cam, api, rtsp_base, stream)
+    cfg = build_config(picked, api, rtsp_base, streams)
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     os.chmod(cfg_path, 0o600)

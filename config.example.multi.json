@@ -1,0 +1,44 @@
+{
+  "_comment": "Copy to ~/.config/xiaomi-go2rtc-offline/config.json and edit, when the Xiaomi account holds several cameras. No secrets belong in this file: the resolved (signed) URL is harvested from the go2rtc debug log at runtime. Never commit a config.json containing real values - commit this example instead.",
+
+  "_layout": "Every camera has its own camera block and its own instances, because each of them needs its own signature. Only the instance with tutk_owner true may dial that camera directly - a camera accepts one direct session, so a second direct dial would fight the first one.",
+
+  "cameras": [
+    {
+      "camera": {
+        "ip": "192.168.0.100",
+        "did": "000000000",
+        "model": "chuangmi.camera.ipc019",
+        "user_id": "0000000000",
+        "transport": "tcp"
+      },
+      "instances": [
+        {
+          "name": "go2rtc-main",
+          "api": "http://127.0.0.1:1984",
+          "rtsp": "rtsp://127.0.0.1:8554",
+          "stream": "xiaomi_cam000000000",
+          "tutk_owner": true
+        }
+      ]
+    },
+    {
+      "camera": {
+        "ip": "192.168.0.101",
+        "did": "111111111",
+        "model": "mijia.camera.v3",
+        "user_id": "0000000000",
+        "transport": "udp"
+      },
+      "instances": [
+        {
+          "name": "go2rtc-main",
+          "api": "http://127.0.0.1:1984",
+          "rtsp": "rtsp://127.0.0.1:8554",
+          "stream": "xiaomi_cam111111111",
+          "tutk_owner": true
+        }
+      ]
+    }
+  ]
+}

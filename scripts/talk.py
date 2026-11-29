@@ -51,6 +51,22 @@ import urllib.request
 DEFAULT_CONFIG = os.path.expanduser("~/.config/xiaomi-go2rtc-offline/config.json")
 
 
+def load_camera_set(cfg):
+    """Return a list of {"camera": {...}, "instances": [...]}.
+
+    A single camera uses the flat legacy layout:
+        {"camera": {...}, "instances": [...]}
+    Several cameras use:
+        {"cameras": [{"camera": {...}, "instances": [...]}, ...]}
+    """
+    if cfg.get("cameras"):
+        return [
+            {"camera": e["camera"], "instances": e.get("instances") or []}
+            for e in cfg["cameras"]
+        ]
+    return [{"camera": cfg["camera"], "instances": cfg.get("instances") or []}]
+
+
 def load_config(path):
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
@@ -121,6 +137,7 @@ def main():
     ap.add_argument("--silence", type=float, metavar="SECONDS",
                     help="push digital silence instead of a file (safe test)")
     ap.add_argument("--instance", help="instance name from the config")
+    ap.add_argument("--camera", help="相機的 IP 或 did（多相機時用來指定）")
     ap.add_argument("--audio", default="pcma/8000",
                     help="go2rtc audio codec/rate (default pcma/8000)")
     ap.add_argument("--keep", action="store_true",
@@ -133,7 +150,25 @@ def main():
         print(f"FAIL: {e}", file=sys.stderr)
         return 2
 
-    instances = cfg["instances"]
+    entries = load_camera_set(cfg)
+
+    if args.camera:
+        picked = [
+            e for e in entries
+            if args.camera in (e["camera"].get("ip"), e["camera"].get("did"))
+        ]
+        if not picked:
+            print(f"FAIL: unknown camera {args.camera!r}", file=sys.stderr)
+            return 2
+        entries = picked
+    elif len(entries) > 1:
+        print("這個設定有多台相機，請用 --camera 指定其中一台：")
+        for e in entries:
+            cam = e["camera"]
+            print(f"  --camera {cam.get('ip')}   ({cam.get('did')})")
+        return 2
+
+    instances = entries[0]["instances"]
     if args.instance:
         instances = [i for i in instances if i.get("name") == args.instance]
         if not instances:

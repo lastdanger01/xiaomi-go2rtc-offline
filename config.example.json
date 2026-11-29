@@ -1,28 +1,33 @@
 {
   "_comment": "Copy to ~/.config/xiaomi-go2rtc-offline/config.json and edit. No secrets belong in this file: the resolved (signed) URL is harvested from the go2rtc debug log at runtime and pushed straight back into go2rtc. Never commit a config.json containing real values - commit config.example.json instead.",
 
+  "_several_cameras": "This example holds one camera. For several cameras use config.example.multi.json instead - the refresher reads both layouts.",
+
   "camera": {
     "_comment": "The Xiaomi camera. user_id is your Xiaomi account id (NOT a phone number).",
     "ip": "192.168.0.100",
     "did": "000000000",
     "model": "chuangmi.camera.ipc019",
-    "user_id": "0000000000"
+    "user_id": "0000000000",
+    "_transport": "tcp for a TUTK camera, udp for a CS2 camera."
   },
 
   "instances": [
     {
-      "_comment": "A go2rtc instance that serves this camera. api = its HTTP API base, rtsp = its RTSP base, stream = the stream name holding the camera.",
+      "_comment": "A go2rtc instance that serves this camera. api = its HTTP API base, rtsp = its RTSP base, stream = the stream name holding the camera. Only the instance with tutk_owner true may dial the camera directly - a camera accepts one direct session.",
       "name": "go2rtc-main",
       "api": "http://127.0.0.1:1984",
       "rtsp": "rtsp://127.0.0.1:8554",
-      "stream": "xiaomi_cam"
+      "stream": "xiaomi_cam",
+      "tutk_owner": true
     },
     {
-      "_comment": "Optional second instance on another host. Both get refreshed.",
+      "_comment": "Optional second instance on another host. It pulls the picture over RTSP instead of dialing the camera itself, so it has no tutk_owner.",
       "name": "go2rtc-bridge",
       "api": "http://192.168.0.2:1984",
       "rtsp": "rtsp://192.168.0.2:8554",
-      "stream": "xiaomi_cam"
+      "stream": "xiaomi_cam",
+      "pull_from": "rtsp://127.0.0.1:8554/xiaomi_cam"
     }
   ],
 

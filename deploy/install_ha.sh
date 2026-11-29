@@ -25,6 +25,13 @@ CAMERA_DID="${CAMERA_DID:-}"
 CAMERA_MODEL="${CAMERA_MODEL:-}"
 CAMERA_USER_ID="${CAMERA_USER_ID:-}"
 STREAM_NAME="${STREAM_NAME:-}"
+# Several cameras can be configured. The lists hold one entry per camera, in
+# the same order, separated by spaces or commas.
+CAMERA_IPS="${CAMERA_IPS:-$CAMERA_IP}"
+CAMERA_DIDS="${CAMERA_DIDS:-$CAMERA_DID}"
+CAMERA_MODELS="${CAMERA_MODELS:-$CAMERA_MODEL}"
+CAMERA_USER_IDS="${CAMERA_USER_IDS:-$CAMERA_USER_ID}"
+STREAM_NAMES="${STREAM_NAMES:-$STREAM_NAME}"
 REFRESH_MINUTES="${REFRESH_MINUTES:-15}"
 MQTT_HOST="${MQTT_HOST:-}"
 MQTT_PORT="${MQTT_PORT:-1883}"
@@ -74,31 +81,69 @@ ask() {
   printf '%s' "$value"
 }
 
-if [ -z "$CAMERA_IP" ]; then
-  CAMERA_IP="$(ask '攝影機 IP (例如 192.168.31.158)')"
+# The camera list can be given up front as a list, otherwise the user is
+# asked for the addresses. Every address gets its own did, model and stream.
+if [ -z "$CAMERA_IPS" ]; then
+  CAMERA_IPS="$(ask '攝影機 IP，可以有多台，用空白或逗號分隔 (例如 192.168.31.158 192.168.31.161)')"
 fi
-[ -n "$CAMERA_IP" ] || die "需要攝影機 IP"
+[ -n "$CAMERA_IPS" ] || die "需要攝影機 IP"
+
+# Split the lists into one entry per camera.
+split_list() {
+  printf '%s' "$1" | tr ',;' '\n\n' | tr -s ' \t\n' '\n' | grep -v '^$' || true
+}
+
+IPS=()
+while IFS= read -r line; do IPS+=("$line"); done < <(split_list "$CAMERA_IPS")
+[ "${#IPS[@]}" -gt 0 ] || die "需要攝影機 IP"
+
+DIDS=()
+while IFS= read -r line; do DIDS+=("$line"); done < <(split_list "$CAMERA_DIDS")
+MODELS=()
+while IFS= read -r line; do MODELS+=("$line"); done < <(split_list "$CAMERA_MODELS")
+USER_IDS=()
+while IFS= read -r line; do USER_IDS+=("$line"); done < <(split_list "$CAMERA_USER_IDS")
+STREAMS=()
+while IFS= read -r line; do STREAMS+=("$line"); done < <(split_list "$STREAM_NAMES")
+
+say "  要設定 ${#IPS[@]} 台相機"
 
 # go2rtc already knows the account and can list the cameras, so the did and
 # the model can be filled in automatically. The wizard already knows how to
 # read both, so reuse it instead of parsing the config a second time.
-if [ -z "$CAMERA_DID" ] || [ -z "$CAMERA_MODEL" ] || [ -z "$CAMERA_USER_ID" ]; then
-  DETECTED="$(python3 "${CONFIG_DIR}/setup.py" --api "$API" --camera-ip "$CAMERA_IP" \
+NEED_DETECT=0
+for i in "${!IPS[@]}"; do
+  [ -z "${DIDS[$i]:-}" ] || [ -z "${MODELS[$i]:-}" ] || [ -z "${USER_IDS[$i]:-}" ] && NEED_DETECT=1
+done
+if [ "$NEED_DETECT" = "1" ]; then
+  DETECTED="$(python3 "${CONFIG_DIR}/setup.py" --api "$API" \
+      $(printf -- '--camera-ip %s ' "${IPS[@]}") \
       --no-schedule --no-stream --detect-only 2>/dev/null || true)"
   if [ -n "$DETECTED" ]; then
-    CAMERA_USER_ID="$(printf '%s' "$DETECTED" | sed -nE 's/^user_id=(.*)$/\1/p' | head -1)"
-    CAMERA_DID="$(printf '%s' "$DETECTED" | sed -nE 's/^did=(.*)$/\1/p' | head -1)"
-    CAMERA_MODEL="$(printf '%s' "$DETECTED" | sed -nE 's/^model=(.*)$/\1/p' | head -1)"
-    [ -n "$CAMERA_USER_ID" ] && say "  從 go2rtc 找到小米帳號 ID: $CAMERA_USER_ID"
-    [ -n "$CAMERA_DID" ] && say "  自動帶入 did=$CAMERA_DID"
-    [ -n "$CAMERA_MODEL" ] && say "  自動帶入 model=$CAMERA_MODEL"
+    DET_USER="$(printf '%s' "$DETECTED" | sed -nE 's/^user_id=(.*)$/\1/p' | head -1)"
+    DET_DIDS=()
+    while IFS= read -r line; do DET_DIDS+=("$line"); done < <(printf '%s' "$DETECTED" | sed -nE 's/^did=(.*)$/\1/p')
+    DET_MODELS=()
+    while IFS= read -r line; do DET_MODELS+=("$line"); done < <(printf '%s' "$DETECTED" | sed -nE 's/^model=(.*)$/\1/p')
+    say "  從 go2rtc 找到小米帳號 ID: $DET_USER"
+    for i in "${!IPS[@]}"; do
+      [ -n "${DIDS[$i]:-}" ]   || DIDS[$i]="${DET_DIDS[$i]:-}"
+      [ -n "${MODELS[$i]:-}" ] || MODELS[$i]="${DET_MODELS[$i]:-}"
+      [ -n "${USER_IDS[$i]:-}" ] || USER_IDS[$i]="$DET_USER"
+      [ -n "${DIDS[$i]:-}" ]   && say "  ${IPS[$i]}: did=${DIDS[$i]}"
+      [ -n "${MODELS[$i]:-}" ] && say "  ${IPS[$i]}: model=${MODELS[$i]}"
+    done
   fi
 fi
 
-[ -n "$CAMERA_DID" ]     || CAMERA_DID="$(ask '裝置 ID (did)')"
-[ -n "$CAMERA_MODEL" ]   || CAMERA_MODEL="$(ask '型號 (model，例如 chuangmi.camera.ipc019)')"
-[ -n "$CAMERA_USER_ID" ] || CAMERA_USER_ID="$(ask '小米帳號 ID (不是手機號)')"
-[ -n "$STREAM_NAME" ]    || STREAM_NAME="xiaomi_cam${CAMERA_IP##*.}"
+for i in "${!IPS[@]}"; do
+  [ -n "${DIDS[$i]:-}" ]     || DIDS[$i]="$(ask "裝置 ID (did) [${IPS[$i]}]")"
+  [ -n "${MODELS[$i]:-}" ]   || MODELS[$i]="$(ask "型號 (model，例如 chuangmi.camera.ipc019) [${IPS[$i]}]")"
+  [ -n "${USER_IDS[$i]:-}" ] || USER_IDS[$i]="$(ask "小米帳號 ID (不是手機號) [${IPS[$i]}]")"
+  # The stream name defaults to the did, because a camera changes its IP over
+  # time and the name would follow it.
+  [ -n "${STREAMS[$i]:-}" ] || STREAMS[$i]="xiaomi_cam${DIDS[$i]}"
+done
 
 # --- config ----------------------------------------------------------------
 say "寫入設定"
@@ -109,37 +154,72 @@ print(u.hostname or '127.0.0.1')
 ")"
 RTSP_BASE="rtsp://${API_HOST}:8554"
 
-python3 - "$CONFIG_DIR/config.json" <<PY
+python3 - "$CONFIG_DIR/config.json" "$API" "$RTSP_BASE" \
+    "$MQTT_HOST" "$MQTT_PORT" "$MQTT_USERNAME" "$MQTT_PASSWORD" \
+    "${IPS[@]}" "${DIDS[@]}" "${MODELS[@]}" "${USER_IDS[@]}" "${STREAMS[@]}" <<'PY'
 import json, os, sys
-path = sys.argv[1]
-cfg = {
-    "camera": {
-        "ip": "${CAMERA_IP}",
-        "did": "${CAMERA_DID}",
-        "model": "${CAMERA_MODEL}",
-        "user_id": "${CAMERA_USER_ID}",
-    },
-    "instances": [
-        {
-            "name": "go2rtc-ha",
-            "api": "${API}",
-            "rtsp": "${RTSP_BASE}",
-            "stream": "${STREAM_NAME}",
-            "tutk_owner": True,
-        }
-    ],
-}
-if "${MQTT_HOST}":
+
+args = sys.argv[1:]
+path, api, rtsp_base = args[0], args[1], args[2]
+mqtt_host, mqtt_port, mqtt_username, mqtt_password = args[3:7]
+
+# The lists come in as one argument each, in the order ips, dids, models,
+# user ids, streams. A missing entry is an empty string.
+rest = args[7:]
+count = len(rest) // 5
+ips, dids, models, user_ids, streams = rest[:count], rest[count:count * 2], \
+    rest[count * 2:count * 3], rest[count * 3:count * 4], rest[count * 4:]
+
+entries = []
+for index in range(count):
+    ip = ips[index].strip()
+    did = dids[index].strip()
+    model = models[index].strip()
+    user_id = user_ids[index].strip()
+    if not (ip and did and model and user_id):
+        print(f"ERROR: a camera is missing ip, did, model or user_id: {ip!r}",
+              file=sys.stderr)
+        sys.exit(1)
+    stream = streams[index].strip() or f"xiaomi_cam{did}"
+    entries.append({
+        "camera": {
+            "ip": ip,
+            "did": did,
+            "model": model,
+            "user_id": user_id,
+            "transport": "tcp",
+        },
+        "instances": [
+            {
+                "name": "go2rtc-ha",
+                "api": api,
+                "rtsp": rtsp_base,
+                "stream": stream,
+                "tutk_owner": True,
+            }
+        ],
+    })
+
+# One camera uses the flat layout, several use the list layout. The refresher
+# reads both.
+if len(entries) == 1:
+    cfg = {"camera": entries[0]["camera"], "instances": entries[0]["instances"]}
+else:
+    cfg = {"cameras": entries}
+
+if mqtt_host:
     cfg["mqtt"] = {
-        "host": "${MQTT_HOST}",
-        "port": int("${MQTT_PORT}"),
-        "username": "${MQTT_USERNAME}",
-        "password": "${MQTT_PASSWORD}",
+        "host": mqtt_host,
+        "port": int(mqtt_port or 1883),
+        "username": mqtt_username,
+        "password": mqtt_password,
     }
+
 with open(path, "w", encoding="utf-8") as f:
     json.dump(cfg, f, ensure_ascii=False, indent=2)
 os.chmod(path, 0o600)
 print("  " + path)
+print(f"  {len(entries)} camera(s)")
 PY
 
 # --- schedule --------------------------------------------------------------

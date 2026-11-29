@@ -26,6 +26,7 @@ options:
   camera_model: ""
   camera_user_id: ""
   stream_name: ""
+  cameras: ""
   refresh_minutes: 15
   mqtt_host: ""
   mqtt_port: 1883
@@ -38,6 +39,7 @@ schema:
   camera_model: str
   camera_user_id: str
   stream_name: str?
+  cameras: str?
   refresh_minutes: int
   mqtt_host: str?
   mqtt_port: int
